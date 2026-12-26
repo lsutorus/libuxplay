@@ -483,7 +483,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
             if (jpeg_pipeline) {
                 g_string_append(launch, "jpegdec ");
             } else {
-                g_string_append(launch, "queue ! ");
+                if (video_sync) {
+                    g_string_append(launch, "queue ! ");
+                }
                 g_string_append(launch, parser);
                 g_string_append(launch, " ! ");
                 if (!rtp) {
@@ -498,7 +500,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                 append_videoflip(launch, &videoflip[0], &videoflip[1]);
                 g_string_append(launch, converter);
                 g_string_append(launch, " ! ");
-                g_string_append(launch, "videoscale ! ");
+                if (!strstr(videosink, "d3d11videosink") && !strstr(videosink, "d3d12videosink")) {
+                    g_string_append(launch, "videoscale ! ");
+                }
                 if (jpeg_pipeline) {
                     g_string_append(launch, " imagefreeze allow-replace=TRUE ! textoverlay name=metadata_overlay ! ");
                 }
@@ -512,7 +516,13 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                     g_string_append(launch, " sync=true");
                     sync = true;
                 } else {
-                    g_string_append(launch, " sync=false");
+                    if (strstr(videosink, "d3d12videosink")) {
+                        g_string_append(launch, " sync=false async=false enable-last-sample=false qos=false render-delay=0 direct-swapchain=true");
+                    } else if (strstr(videosink, "d3d11videosink")) {
+                        g_string_append(launch, " sync=false async=false enable-last-sample=false qos=false render-delay=0");
+                    } else {
+                        g_string_append(launch, " sync=false enable-last-sample=false qos=false");
+                    }
                     sync = false;
                 }
             }
