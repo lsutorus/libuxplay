@@ -22,6 +22,7 @@
 
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
+#include <gst/video/videooverlay.h>
 #include "video_renderer.h"
 
 #define SECOND_IN_NSECS 1000000000UL
@@ -36,7 +37,123 @@ static unsigned char X11_search_attempts = 0;
 
 static GstClockTime gst_video_pipeline_base_time = GST_CLOCK_TIME_NONE;
 static logger_t *logger = NULL;
-static unsigned short width, height, width_source, height_source;  /* not currently used */
+static unsigned short width, height, width_source, height_source;
+
+static gpointer g_overlay_hwnd = NULL;
+static GMutex g_overlay_mutex;
+static GstElement *g_active_overlay = NULL;
+static gulong g_caps_handler_id = 0;
+static GstPad *g_active_sink_pad = NULL;
+static video_renderer_size_cb_t g_size_cb = NULL;
+static gpointer g_size_cb_user_data = NULL;
+static int g_last_emitted_w = 0;
+static int g_last_emitted_h = 0;
+
+static void emit_video_size_if_changed(int w, int h) {
+    video_renderer_size_cb_t cb = NULL;
+    gpointer ud = NULL;
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    g_mutex_lock(&g_overlay_mutex);
+    if (w != g_last_emitted_w || h != g_last_emitted_h) {
+        g_last_emitted_w = w;
+        g_last_emitted_h = h;
+        cb = g_size_cb;
+        ud = g_size_cb_user_data;
+    }
+    g_mutex_unlock(&g_overlay_mutex);
+    if (cb) {
+        cb(w, h, ud);
+    }
+}
+
+static void on_sink_pad_caps_changed(GObject *pad_obj, GParamSpec *pspec, gpointer user_data) {
+    (void)pspec;
+    (void)user_data;
+    GstCaps *caps = gst_pad_get_current_caps(GST_PAD(pad_obj));
+    if (!caps) {
+        return;
+    }
+    if (gst_caps_get_size(caps) > 0) {
+        const GstStructure *st = gst_caps_get_structure(caps, 0);
+        gint w = 0, h = 0;
+        if (gst_structure_get_int(st, "width", &w) && gst_structure_get_int(st, "height", &h)) {
+            emit_video_size_if_changed((int)w, (int)h);
+        }
+    }
+    gst_caps_unref(caps);
+}
+
+static GstBusSyncReply video_overlay_bus_sync_handler(GstBus *bus, GstMessage *message, gpointer user_data) {
+    (void)bus;
+    (void)user_data;
+    if (!gst_is_video_overlay_prepare_window_handle_message(message)) {
+        return GST_BUS_PASS;
+    }
+    guintptr hwnd = (guintptr) g_atomic_pointer_get(&g_overlay_hwnd);
+    if (!hwnd) {
+        return GST_BUS_PASS;
+    }
+    GstObject *src = GST_MESSAGE_SRC(message);
+    if (src && GST_IS_VIDEO_OVERLAY(src)) {
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(src), "force-aspect-ratio")) {
+            g_object_set(G_OBJECT(src), "force-aspect-ratio", TRUE, NULL);
+        }
+        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(src), hwnd);
+
+        g_mutex_lock(&g_overlay_mutex);
+        if (g_active_sink_pad && g_caps_handler_id) {
+            g_signal_handler_disconnect(g_active_sink_pad, g_caps_handler_id);
+            g_caps_handler_id = 0;
+        }
+        if (g_active_sink_pad) {
+            gst_object_unref(g_active_sink_pad);
+            g_active_sink_pad = NULL;
+        }
+        if (g_active_overlay) {
+            gst_object_unref(g_active_overlay);
+            g_active_overlay = NULL;
+        }
+        g_active_overlay = GST_ELEMENT(gst_object_ref(src));
+        GstPad *sink_pad = gst_element_get_static_pad(GST_ELEMENT(src), "sink");
+        if (sink_pad) {
+            g_active_sink_pad = sink_pad;
+            g_caps_handler_id = g_signal_connect(sink_pad, "notify::caps", G_CALLBACK(on_sink_pad_caps_changed), NULL);
+        }
+        g_mutex_unlock(&g_overlay_mutex);
+
+        gst_message_unref(message);
+        return GST_BUS_DROP;
+    }
+    return GST_BUS_PASS;
+}
+
+void video_renderer_set_window_handle(void *hwnd) {
+    g_atomic_pointer_set(&g_overlay_hwnd, hwnd);
+}
+
+void video_renderer_set_size_callback(video_renderer_size_cb_t cb, void *user_data) {
+    g_mutex_lock(&g_overlay_mutex);
+    g_size_cb = cb;
+    g_size_cb_user_data = user_data;
+    g_last_emitted_w = 0;
+    g_last_emitted_h = 0;
+    g_mutex_unlock(&g_overlay_mutex);
+}
+
+void video_renderer_expose(void) {
+    GstElement *overlay = NULL;
+    g_mutex_lock(&g_overlay_mutex);
+    if (g_active_overlay) {
+        overlay = GST_ELEMENT(gst_object_ref(g_active_overlay));
+    }
+    g_mutex_unlock(&g_overlay_mutex);
+    if (overlay) {
+        gst_video_overlay_expose(GST_VIDEO_OVERLAY(overlay));
+        gst_object_unref(overlay);
+    }
+}
 static bool first_packet = false;
 static bool sync = false;
 static bool auto_videosink = true;
@@ -178,6 +295,11 @@ void video_renderer_size(float *f_width_source, float *f_height_source, float *f
     width = (unsigned short) *f_width;
     height = (unsigned short) *f_height;
     logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
+    if (width_source > 0 && height_source > 0) {
+        emit_video_size_if_changed((int)width_source, (int)height_source);
+    } else if (width > 0 && height > 0) {
+        emit_video_size_if_changed((int)width, (int)height);
+    }
 }
 
 GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
@@ -464,7 +586,8 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
             }
         }
 #endif
-        renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
+        renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
+        gst_bus_set_sync_handler(renderer_type[i]->bus, video_overlay_bus_sync_handler, NULL, NULL);
         gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
         GstState state;
         GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
@@ -742,6 +865,21 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
             gst_object_unref (renderer->textsrc);
             renderer->textsrc = NULL;
         }	
+        g_mutex_lock(&g_overlay_mutex);
+        if (g_active_overlay && gst_object_has_as_ancestor(GST_OBJECT(g_active_overlay), GST_OBJECT(renderer->pipeline))) {
+            if (g_active_sink_pad && g_caps_handler_id) {
+                g_signal_handler_disconnect(g_active_sink_pad, g_caps_handler_id);
+                g_caps_handler_id = 0;
+            }
+            if (g_active_sink_pad) {
+                gst_object_unref(g_active_sink_pad);
+                g_active_sink_pad = NULL;
+            }
+            gst_object_unref(g_active_overlay);
+            g_active_overlay = NULL;
+        }
+        g_mutex_unlock(&g_overlay_mutex);
+        gst_bus_set_sync_handler(renderer->bus, NULL, NULL, NULL);
         gst_object_unref(renderer->bus);
         gst_object_unref(renderer->pipeline);
 #ifdef X_DISPLAY_FIX
@@ -764,8 +902,26 @@ void video_renderer_destroy() {
     for (int i = 0; i < n_renderers; i++) {
         if (renderer_type[i]) {
             video_renderer_destroy_instance(renderer_type[i]);
+            renderer_type[i] = NULL;
         }
     }
+    renderer = NULL;
+    g_mutex_lock(&g_overlay_mutex);
+    if (g_active_sink_pad && g_caps_handler_id) {
+        g_signal_handler_disconnect(g_active_sink_pad, g_caps_handler_id);
+        g_caps_handler_id = 0;
+    }
+    if (g_active_sink_pad) {
+        gst_object_unref(g_active_sink_pad);
+        g_active_sink_pad = NULL;
+    }
+    if (g_active_overlay) {
+        gst_object_unref(g_active_overlay);
+        g_active_overlay = NULL;
+    }
+    g_last_emitted_w = 0;
+    g_last_emitted_h = 0;
+    g_mutex_unlock(&g_overlay_mutex);
 }
 
 static void get_stream_status_name(GstStreamStatusType type, char *name, size_t len) {

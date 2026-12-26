@@ -3473,6 +3473,18 @@ void stop_uxplay() {
     }
 }
 
+void uxplay_set_video_hwnd(void *hwnd) {
+    video_renderer_set_window_handle(hwnd);
+}
+
+void uxplay_set_video_size_callback(uxplay_video_size_cb cb, void *user_data) {
+    video_renderer_set_size_callback(cb, user_data);
+}
+
+void uxplay_expose_video(void) {
+    video_renderer_expose();
+}
+
 static void cleanup() {
     if (use_audio) {
         audio_renderer_destroy();

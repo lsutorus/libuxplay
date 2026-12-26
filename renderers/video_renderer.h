@@ -74,6 +74,12 @@ bool video_get_playback_info(double *duration, double *position, double *seek_st
 int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265);
 unsigned int video_renderer_listen(void *loop, int id);
 bool video_renderer_eos_watch();
+typedef void (*video_renderer_size_cb_t)(int width, int height, void *user_data);
+
+void video_renderer_set_window_handle(void *hwnd);
+void video_renderer_set_size_callback(video_renderer_size_cb_t cb, void *user_data);
+void video_renderer_expose(void);
+
 void video_renderer_hls_set_volume(double volume);
 #ifdef __cplusplus
 }
